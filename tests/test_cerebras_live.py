@@ -156,7 +156,97 @@ def test_deepgram_transcription(monkeypatch):
     assert text == "open calculator"
     req = seen[0]
     assert req.url.host == "api.deepgram.com" and req.url.path == "/v1/listen"
-    assert req.url.params["model"] == "nova-3" and req.url.params["detect_language"] == "true"
+    assert req.url.params["model"] == "nova-3" and req.url.params["language"] == "multi"
     assert req.headers["authorization"] == "Token dg-test-key-123456"
     assert req.headers["content-type"] == "audio/wav"
     assert req.content.startswith(b"RIFF")
+
+    # Flux spec maps to nova-3 for REST push-to-talk while Flux WS handles Live mode.
+    stt_flux = make_stt("deepgram:flux-general-en", Config())
+    assert asyncio.run(stt_flux.transcribe(b"\x00\x00" * 1600, 16000)) == "open calculator"
+    assert seen[1].url.params["model"] == "nova-3" and seen[1].url.params["language"] == "en"
+
+
+def test_flux_ws_url_and_streaming_turn(monkeypatch):
+    from freefall.live import cerebras as cl
+
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "dg-flux-key-123456")
+    monkeypatch.setenv("CEREBRAS_API_KEY", "csk-test12345678")
+
+    url, key = cl._flux_ws_url(Config(stt="deepgram:flux-general-multi"), 16000)
+    assert key == "dg-flux-key-123456"
+    assert url.startswith("wss://api.deepgram.com/v2/listen?")
+    assert "model=flux-general-multi" in url and "encoding=linear16" in url and "sample_rate=16000" in url
+
+    url_en, _ = cl._flux_ws_url(Config(stt="deepgram:nova-3", stt_language="en"), 16000)
+    assert "model=flux-general-en" in url_en
+
+    assert cl._flux_ws_url(Config(stt="whisper:small"), 16000) is None
+
+    # Simulate Deepgram Flux TurnInfo messages (cumulative partials -> delta emission -> EndOfTurn).
+    class FakeFluxWS:
+        def __init__(self):
+            self.sent: list[bytes | str] = []
+            self._closed = asyncio.Event()
+            self._msgs = [
+                json.dumps({"type": "TurnInfo", "event": "StartOfTurn", "transcript": "open"}),
+                json.dumps({"type": "TurnInfo", "event": "Update", "transcript": "open calc"}),
+                json.dumps({"type": "TurnInfo", "event": "Update", "transcript": "open calculator"}),
+                json.dumps({"type": "TurnInfo", "event": "EndOfTurn", "transcript": "open calculator"}),
+            ]
+
+        async def send(self, data):
+            self.sent.append(data)
+
+        async def close(self):
+            self._closed.set()
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._msgs:
+                return self._msgs.pop(0)
+            await self._closed.wait()
+            raise StopAsyncIteration
+
+    fake_ws = FakeFluxWS()
+
+    async def fake_connect(url, **kw):
+        assert kw["additional_headers"]["Authorization"] == "Token dg-flux-key-123456"
+        return fake_ws
+
+    c = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: sse(
+                [
+                    {"choices": [{"delta": {"role": "assistant", "content": "Opened Calculator."}}]},
+                    {"choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 5}},
+                ]
+            )
+        )
+    )
+    monkeypatch.setattr(cl.websockets, "connect", fake_connect)
+    monkeypatch.setattr(_http, "client", lambda base_url="": c)
+
+    async def run():
+        b = make_backend("cerebras-live:inkling-2-small", Config(stt="deepgram:flux-general-multi"))
+        await b.connect("You are Freefall live.", TOOLS)
+        await b.send_audio(b"\x01\x00" * 320, 16000)
+        events = []
+        async for ev in b.events():
+            events.append(ev)
+            if ev.kind == "turn_complete":
+                await b.close()
+        return events
+
+    events = asyncio.run(run())
+    partials = [e.text for e in events if e.kind == "transcript_in" and not e.final]
+    finals = [e.text for e in events if e.kind == "transcript_in" and e.final]
+    assert "".join(partials) == "open calculator"
+    assert finals == ["open calculator"]
+    assert any(e.kind == "activity" and e.active for e in events)
+    assert any(e.kind == "activity" and not e.active for e in events)
+    assert any(e.kind == "transcript_out" and e.text == "Opened Calculator." for e in events)
+    assert any(isinstance(x, bytes) for x in fake_ws.sent)
+    assert any(isinstance(x, str) and "CloseStream" in x for x in fake_ws.sent)

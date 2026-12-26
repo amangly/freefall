@@ -3,10 +3,13 @@
 Cerebras Inference serves `inkling-2-small` over Chat Completions (text + JPEG/PNG
 images + multi-turn tool calls at ~1,500 tok/s), with no audio-input channel.
 This backend implements `LiveBackend` by combining:
-  - local voice activity detection (`EnergyVAD`) on incoming 16 kHz mic audio;
-  - local or configured speech-to-text (prefers configured STT, else any installed
-    on-device `local_speech` model such as `whisper:small` or `parakeet:v3`);
-  - streaming Chat Completions against `https://api.cerebras.ai/v1/chat/completions`
+  - Deepgram Flux v2 real-time WebSocket (`wss://api.deepgram.com/v2/listen`,
+    `flux-general-multi` / `flux-general-en`) when `DEEPGRAM_API_KEY` is set and
+    Deepgram STT is configured — native ~100 ms end-of-turn detection, live
+    interim transcripts, and reliable barge-in with zero per-turn handshake;
+  - Fallback to local voice activity detection (`EnergyVAD`) + configured or
+    on-device `local_speech` STT (`whisper:small` / `parakeet:v3`);
+  - Streaming Chat Completions against `https://api.cerebras.ai/v1/chat/completions`
     with LiveAgent's tool specs (`act`, `find`, `check`, `say`, `draw`, `task`),
     replaying complete assistant messages (including `reasoning` and `tool_calls`)
     and attaching only the newest screenshot so every request stays within
@@ -21,13 +24,16 @@ import re
 import sys
 from contextlib import suppress
 from typing import Any, AsyncIterator, Sequence
+from urllib.parse import urlencode
+
+import websockets
 
 from ..audio import local_speech
 from ..audio.stt import make_stt
 from ..audio.vad import EnergyVAD
-from ..config import Config
+from ..config import Config, split_spec, ws_proxy
 from ..providers._http import sse_json
-from ..providers.cerebras import BASE_URL, KEY_ENV, REASONING_HEADROOM, _requires_reasoning
+from ..providers.cerebras import BASE_URL, KEY_ENV, REASONING_HEADROOM
 from ..redact import describe_error, redact_provider_text
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
@@ -91,9 +97,38 @@ def _parse_args(raw: str) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _flux_ws_url(config: Config, rate: int) -> tuple[str, str] | None:
+    """Return `(ws_url, api_key)` for Deepgram Flux v2 streaming when Deepgram
+    STT is configured with a key, else None."""
+    vendor, model = split_spec(config.stt or "")
+    if vendor != "deepgram":
+        return None
+    key = config.api_key("deepgram")
+    if not key:
+        return None
+    base = (config.base_url("deepgram") or "https://api.deepgram.com").rstrip("/")
+    ws_base = re.sub(r"^http", "ws", base, count=1)
+    if model.startswith("flux"):
+        flux_model = model
+    elif (config.stt_language or "").strip().lower().startswith("en"):
+        flux_model = "flux-general-en"
+    else:
+        flux_model = "flux-general-multi"
+    params = urlencode(
+        {
+            "model": flux_model,
+            "encoding": "linear16",
+            "sample_rate": str(rate),
+            "eot_threshold": "0.7",
+            "eot_timeout_ms": "1800",
+        }
+    )
+    return f"{ws_base}/v2/listen?{params}", key
+
+
 def _resolve_stt(config: Config):
-    """Find a working STT backend for Cerebras Live: configured STT when usable,
-    else any on-device speech model already installed on this computer."""
+    """Find a working batch STT backend for Cerebras Live: configured STT when
+    usable, else any on-device speech model already installed on this computer."""
     spec = (config.stt or "").strip()
     if spec and spec.lower() not in ("off", "none"):
         try:
@@ -141,6 +176,7 @@ class CerebrasLiveBackend:
         self._speak = speak
         self._reasoning_effort = (config.reasoning_effort or "").strip()
         self._stt = stt
+        self._stt_injected = stt is not None
         self._vad = EnergyVAD(rate=self.audio_rate, hangover_ms=max(450, silence_ms))
         self._system = ""
         self._tools: list[dict[str, Any]] = []
@@ -150,6 +186,8 @@ class CerebrasLiveBackend:
         self._q: asyncio.Queue[LiveEvent] = asyncio.Queue()
         self._turn_task: asyncio.Task | None = None
         self._stt_task: asyncio.Task | None = None
+        self._flux_ws: Any = None
+        self._flux_reader: asyncio.Task | None = None
         self._pending_tools: dict[str, dict[str, Any] | None] = {}
         self._tools_ready: asyncio.Event | None = None
         self._closed = False
@@ -163,8 +201,89 @@ class CerebrasLiveBackend:
             raise RuntimeError("no base URL for cerebras")
         self._system = system
         self._tools = _tool_defs(tools)
+        if not self._stt_injected:
+            await self._connect_flux()
         if self._stt is None:
             self._stt = _resolve_stt(self._config)
+
+    async def _connect_flux(self) -> None:
+        target = _flux_ws_url(self._config, self.audio_rate)
+        if target is None:
+            return
+        url, key = target
+        try:
+            ws = await websockets.connect(
+                url,
+                additional_headers={"Authorization": f"Token {key}"},
+                open_timeout=8.0,
+                ping_interval=15.0,
+                ping_timeout=15.0,
+                proxy=ws_proxy(url),
+            )
+            self._flux_ws = ws
+            self._flux_reader = asyncio.create_task(self._read_flux(ws))
+        except Exception as exc:
+            print(
+                f"Cerebras Live: Deepgram Flux WS unavailable ({describe_error(exc, 120)}); using fallback STT",
+                file=sys.stderr,
+                flush=True,
+            )
+            self._flux_ws = None
+
+    async def _read_flux(self, ws: Any) -> None:
+        active = False
+        sent_prefix = ""
+        try:
+            async for raw in ws:
+                if self._closed:
+                    return
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if msg.get("type") != "TurnInfo":
+                    continue
+                event = msg.get("event")
+                transcript = str(msg.get("transcript") or "").strip()
+                if event == "StartOfTurn":
+                    if not active:
+                        active = True
+                        sent_prefix = ""
+                        await self._cancel_turn(interrupted=True)
+                        await self._q.put(LiveEvent("activity", active=True))
+                    if transcript and transcript.startswith(sent_prefix) and len(transcript) > len(sent_prefix):
+                        delta = transcript[len(sent_prefix) :]
+                        sent_prefix = transcript
+                        await self._q.put(LiveEvent("transcript_in", text=delta, final=False))
+                elif event == "Update" and active and transcript:
+                    if transcript.startswith(sent_prefix) and len(transcript) > len(sent_prefix):
+                        delta = transcript[len(sent_prefix) :]
+                        sent_prefix = transcript
+                        await self._q.put(LiveEvent("transcript_in", text=delta, final=False))
+                elif event == "EndOfTurn":
+                    sent_prefix = ""
+                    if active:
+                        active = False
+                        await self._q.put(LiveEvent("activity", active=False))
+                    if transcript and re.search(r"[A-Za-z0-9\u00C0-\u024F\u0400-\u9FFF]", transcript):
+                        await self._q.put(LiveEvent("transcript_in", text=transcript, final=True))
+                        await self.send_text(transcript)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not self._closed:
+                print(
+                    f"Cerebras Live: Deepgram Flux stream ended ({describe_error(exc, 120)}); falling back to batch STT",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        finally:
+            if self._flux_ws is ws:
+                self._flux_ws = None
+            if active and not self._closed:
+                await self._q.put(LiveEvent("activity", active=False))
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -183,6 +302,13 @@ class CerebrasLiveBackend:
             return
         if rate != self.audio_rate:
             pcm = resample_pcm16(pcm, rate, self.audio_rate)
+        ws = self._flux_ws
+        if ws is not None:
+            try:
+                await ws.send(pcm)
+                return
+            except Exception:
+                self._flux_ws = None
         for ev in self._vad.feed(pcm, emit_speech=False):
             if ev.kind == "start":
                 await self._cancel_turn(interrupted=True)
@@ -394,6 +520,17 @@ class CerebrasLiveBackend:
                 self._tools_ready = None
             await self._q.put(LiveEvent("turn_complete"))
         except asyncio.CancelledError:
+            if self._history and self._history[-1].get("role") == "assistant" and self._history[-1].get("tool_calls"):
+                for tc in self._history[-1]["tool_calls"]:
+                    cid = tc["id"]
+                    res = self._pending_tools.get(cid) or {"ok": False, "error": "interrupted by user"}
+                    self._history.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "content": json.dumps(res, ensure_ascii=False),
+                        }
+                    )
             raise
         except Exception as exc:
             msg = describe_error(exc, 200)
@@ -410,6 +547,14 @@ class CerebrasLiveBackend:
 
     async def close(self) -> None:
         self._closed = True
+        ws, self._flux_ws = self._flux_ws, None
+        if ws is not None:
+            with suppress(Exception):
+                await ws.send(json.dumps({"type": "CloseStream"}))
+            with suppress(Exception):
+                await ws.close()
+        if self._flux_reader is not None and not self._flux_reader.done():
+            self._flux_reader.cancel()
         if self._stt_task is not None and not self._stt_task.done():
             self._stt_task.cancel()
         await self._cancel_turn(interrupted=False)

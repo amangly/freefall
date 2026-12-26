@@ -143,50 +143,6 @@ class OpenAITranscription:
         return (_json_object(resp, "STT").get("text") or "").strip()
 
 
-class DeepgramTranscription:
-    """Deepgram /v1/listen pre-recorded REST transcription (e.g. deepgram:nova-3)."""
-
-    def __init__(self, model: str, api_key: str | None, base_url: str, language: str = ""):
-        self.model = model or "nova-3"
-        self.name = f"deepgram:{self.model}"
-        self._key = api_key
-        self.base_url = base_url.rstrip("/")
-        self.language = normalize_language(language)
-        self.last_ms = 0.0
-
-    @property
-    def key_missing(self) -> bool:
-        return not self._key
-
-    async def transcribe(self, pcm: bytes, rate: int) -> str:
-        if not self._key:
-            raise MissingSTTKey(self.name)
-        params: dict[str, str] = {"model": self.model, "smart_format": "true"}
-        if self.language:
-            params["language"] = self.language
-        else:
-            params["detect_language"] = "true"
-        t0 = time.perf_counter()
-        resp = await client(self.base_url).post(
-            f"{self.base_url}/v1/listen",
-            params=params,
-            headers={"authorization": f"Token {self._key}", "content-type": "audio/wav"},
-            content=pcm_to_wav(pcm, rate),
-            timeout=httpx.Timeout(30.0),
-        )
-        self.last_ms = (time.perf_counter() - t0) * 1000
-        if resp.status_code >= 400:
-            raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
-        data = _json_object(resp, "STT")
-        channels = (data.get("results") or {}).get("channels") or []
-        if not isinstance(channels, list) or not channels:
-            return ""
-        alts = (channels[0] or {}).get("alternatives") or []
-        if not isinstance(alts, list) or not alts:
-            return ""
-        return str((alts[0] or {}).get("transcript") or "").strip()
-
-
 class GeminiTranscription:
     _PROMPT = "Transcribe this audio verbatim. Return only the spoken words, or an empty string if there is no speech."
 
@@ -480,7 +436,12 @@ class DeepSeekTranscription:
 
 
 class DeepgramTranscription:
-    """Deepgram /v1/listen pre-recorded REST transcription (e.g. deepgram:nova-3)."""
+    """Deepgram /v1/listen pre-recorded REST transcription (e.g. deepgram:nova-3).
+
+    When `stt` names a WebSocket-only Flux model (`deepgram:flux-general-en` or
+    `deepgram:flux-general-multi`), REST push-to-talk calls use `nova-3` with the
+    matching language so both push-to-talk and Flux Live work from one setting.
+    """
 
     def __init__(self, model: str, api_key: str | None, base_url: str, language: str = ""):
         self.model = model or "nova-3"
@@ -494,18 +455,31 @@ class DeepgramTranscription:
     def key_missing(self) -> bool:
         return not self._key
 
+    def _rest_params(self) -> dict[str, str]:
+        rest_model = self.model
+        lang = self.language
+        if rest_model.startswith("flux"):
+            if not lang and rest_model.endswith("-en"):
+                lang = "en"
+            rest_model = "nova-3"
+        params: dict[str, str] = {"model": rest_model, "smart_format": "true"}
+        if lang:
+            params["language"] = lang
+        elif rest_model.startswith("nova-3"):
+            # Nova-3's native multilingual mode avoids detect_language misfiring
+            # (e.g. guessing Danish) on 1-2 second push-to-talk commands.
+            params["language"] = "multi"
+        else:
+            params["detect_language"] = "true"
+        return params
+
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         if not self._key:
             raise MissingSTTKey(self.name)
-        params: dict[str, str] = {"model": self.model, "smart_format": "true"}
-        if self.language:
-            params["language"] = self.language
-        else:
-            params["detect_language"] = "true"
         t0 = time.perf_counter()
         resp = await client(self.base_url).post(
             f"{self.base_url}/v1/listen",
-            params=params,
+            params=self._rest_params(),
             headers={"authorization": f"Token {self._key}", "content-type": "audio/wav"},
             content=pcm_to_wav(pcm, rate),
             timeout=httpx.Timeout(30.0),
