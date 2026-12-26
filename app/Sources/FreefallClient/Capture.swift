@@ -597,7 +597,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen else { return }
-        lastCallback = clock.now()
         guard sb.isValid, let pb = sb.imageBuffer else { return }
         let info = (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first
         let displayTime = (info?[.displayTime] as? NSNumber)?.uint64Value
@@ -606,6 +605,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         // posted even when the frame beats that input's acknowledgement.
         let captured = displayTime.flatMap { clock.at(hostTicks: $0) }
         let status = (info?[.status] as? Int).flatMap { SCFrameStatus(rawValue: $0) }
+        if status == nil || status == .complete || status == .idle {
+            lastCallback = clock.now()
+        }
         process(pb, status: status, displayTime: displayTime, captured: captured)
     }
 

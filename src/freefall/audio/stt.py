@@ -477,13 +477,23 @@ class DeepgramTranscription:
         if not self._key:
             raise MissingSTTKey(self.name)
         t0 = time.perf_counter()
-        resp = await client(self.base_url).post(
-            f"{self.base_url}/v1/listen",
-            params=self._rest_params(),
-            headers={"authorization": f"Token {self._key}", "content-type": "audio/wav"},
-            content=pcm_to_wav(pcm, rate),
-            timeout=httpx.Timeout(30.0),
-        )
+        url = f"{self.base_url}/v1/listen"
+        params = self._rest_params()
+        headers = {"authorization": f"Token {self._key}", "content-type": "audio/wav"}
+        wav = pcm_to_wav(pcm, rate)
+        for attempt in range(2):
+            try:
+                resp = await client(self.base_url).post(
+                    url,
+                    params=params,
+                    headers=headers,
+                    content=wav,
+                    timeout=httpx.Timeout(30.0),
+                )
+                break
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError):
+                if attempt == 1:
+                    raise
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")

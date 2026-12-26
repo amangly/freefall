@@ -166,6 +166,24 @@ def test_deepgram_transcription(monkeypatch):
     assert asyncio.run(stt_flux.transcribe(b"\x00\x00" * 1600, 16000)) == "open calculator"
     assert seen[1].url.params["model"] == "nova-3" and seen[1].url.params["language"] == "en"
 
+    # Retries once when Deepgram closes an idle keep-alive socket (RemoteProtocolError).
+    attempts = 0
+
+    def flaky_handler(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        return httpx.Response(
+            200,
+            json={"results": {"channels": [{"alternatives": [{"transcript": "open safari"}]}]}},
+        )
+
+    c_flaky = httpx.AsyncClient(transport=httpx.MockTransport(flaky_handler))
+    monkeypatch.setattr(stt_mod, "client", lambda base_url="": c_flaky)
+    assert asyncio.run(stt_flux.transcribe(b"\x00\x00" * 1600, 16000)) == "open safari"
+    assert attempts == 2
+
 
 def test_flux_ws_url_and_streaming_turn(monkeypatch):
     from freefall.live import cerebras as cl

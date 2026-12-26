@@ -1223,8 +1223,17 @@ final class AppState: ObservableObject {
             if c.line.hasPrefix("type ") { self?.insertFinished(ok: out.ok, dryRun: c.mode == InputMode.dryRun.rawValue) }
             self?.commandDone(c, out)
         }
-        s.events.error = { [weak self] e in
+        s.events.error = { [weak self, weak s] e in
             if e.code == "insert" || e.code == "bad_event" { self?.insertFinished(ok: false, dryRun: false) }
+            if e.code == "capture_stopped", let self, let s, self.session === s {
+                if self.live { self.endLive(notify: false) }
+                s.close()
+                self.session = nil
+                self.brainSession = nil
+                self.status = .off
+                self.showProblem("Screen capture was stopped from the macOS menu bar. Ask again or turn Live on to reconnect.")
+                return
+            }
             // The overlay shows the short line (ClientSession); when that
             // line could not say it all, the card has the whole reason.
             let n = CompanionNotice.error(code: e.code, message: e.message)
