@@ -126,3 +126,37 @@ def test_strip_old_images_keeps_only_newest():
     cleaned = _strip_old_images(msgs)
     assert cleaned[0]["content"] == "one"
     assert isinstance(cleaned[2]["content"], list) and cleaned[2]["content"][0]["image_url"]["url"] == "data:b"
+
+
+def test_deepgram_transcription(monkeypatch):
+    from freefall.audio import stt as stt_mod
+    from freefall.audio.stt import MissingSTTKey, make_stt
+
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json={"results": {"channels": [{"alternatives": [{"transcript": "open calculator"}]}]}},
+        )
+
+    c = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(stt_mod, "client", lambda base_url="": c)
+    monkeypatch.delenv("DEEPGRAM_API_KEY", raising=False)
+    stt_missing = make_stt("deepgram:nova-3", Config())
+    assert stt_missing.key_missing
+    with pytest.raises(MissingSTTKey):
+        asyncio.run(stt_missing.transcribe(b"\x00\x00" * 1600, 16000))
+
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "dg-test-key-123456")
+    stt = make_stt("deepgram:nova-3", Config())
+    assert not stt.key_missing
+    text = asyncio.run(stt.transcribe(b"\x00\x00" * 1600, 16000))
+    assert text == "open calculator"
+    req = seen[0]
+    assert req.url.host == "api.deepgram.com" and req.url.path == "/v1/listen"
+    assert req.url.params["model"] == "nova-3" and req.url.params["detect_language"] == "true"
+    assert req.headers["authorization"] == "Token dg-test-key-123456"
+    assert req.headers["content-type"] == "audio/wav"
+    assert req.content.startswith(b"RIFF")

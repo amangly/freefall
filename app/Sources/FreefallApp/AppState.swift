@@ -764,7 +764,11 @@ final class AppState: ObservableObject {
     /// of that process only: the selected provider's, the Live model's, and
     /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
     var keyAccountsForBrain: [String] {
-        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: effectiveLiveProvider)
+        var accounts = BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: effectiveLiveProvider)
+        if keyIsSaved("DEEPGRAM_API_KEY") && !accounts.contains("DEEPGRAM_API_KEY") {
+            accounts.append("DEEPGRAM_API_KEY")
+        }
+        return accounts
     }
 
     /// The brain URL as Settings > Brain checks it (plain ws:// rules).

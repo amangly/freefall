@@ -40,6 +40,7 @@ fn company(vendor: &str) -> Option<&'static str> {
         "dashscope" | "qwen" | "qwen-omni" => "Alibaba Cloud",
         "vercel" => "Vercel",
         "groq" => "Groq",
+        "deepgram" => "Deepgram",
         "jev" | "typesafe" => "TypeSafe",
         _ => return None,
     })

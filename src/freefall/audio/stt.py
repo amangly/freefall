@@ -8,6 +8,7 @@
   openai-compatible:<model> a local or self-hosted server; the key is optional
   deepseek:asr            DeepSeek /v1/tools/asr (one model, up to 120 s per request;
                           only when DeepSeek is the model, see cli.serve_notes)
+  deepgram:<model>        Deepgram /v1/listen (e.g. deepgram:nova-3, DEEPGRAM_API_KEY)
   parakeet:v3, canary:180m-flash, whisper:small, whisper:turbo
                           a speech model on this computer, no key (audio/local_speech.py)
   fake:<text>             returns fixed text (tests)
@@ -45,7 +46,13 @@ LOCAL_RATE = 16000  # what Whisper models take; resampling here keeps the server
 LOCAL_DEFAULT_MODEL = "whisper-1"  # whisper.cpp ignores the name; faster-whisper servers want a real one
 
 
-VENDOR_LABELS = {"openai": "OpenAI", "groq": "Groq", "deepseek": "DeepSeek", "gemini": "Gemini"}
+VENDOR_LABELS = {
+    "openai": "OpenAI",
+    "groq": "Groq",
+    "deepseek": "DeepSeek",
+    "deepgram": "Deepgram",
+    "gemini": "Gemini",
+}
 
 
 class MissingSTTKey(RuntimeError):
@@ -134,6 +141,50 @@ class OpenAITranscription:
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
         return (_json_object(resp, "STT").get("text") or "").strip()
+
+
+class DeepgramTranscription:
+    """Deepgram /v1/listen pre-recorded REST transcription (e.g. deepgram:nova-3)."""
+
+    def __init__(self, model: str, api_key: str | None, base_url: str, language: str = ""):
+        self.model = model or "nova-3"
+        self.name = f"deepgram:{self.model}"
+        self._key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.language = normalize_language(language)
+        self.last_ms = 0.0
+
+    @property
+    def key_missing(self) -> bool:
+        return not self._key
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        if not self._key:
+            raise MissingSTTKey(self.name)
+        params: dict[str, str] = {"model": self.model, "smart_format": "true"}
+        if self.language:
+            params["language"] = self.language
+        else:
+            params["detect_language"] = "true"
+        t0 = time.perf_counter()
+        resp = await client(self.base_url).post(
+            f"{self.base_url}/v1/listen",
+            params=params,
+            headers={"authorization": f"Token {self._key}", "content-type": "audio/wav"},
+            content=pcm_to_wav(pcm, rate),
+            timeout=httpx.Timeout(30.0),
+        )
+        self.last_ms = (time.perf_counter() - t0) * 1000
+        if resp.status_code >= 400:
+            raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+        data = _json_object(resp, "STT")
+        channels = (data.get("results") or {}).get("channels") or []
+        if not isinstance(channels, list) or not channels:
+            return ""
+        alts = (channels[0] or {}).get("alternatives") or []
+        if not isinstance(alts, list) or not alts:
+            return ""
+        return str((alts[0] or {}).get("transcript") or "").strip()
 
 
 class GeminiTranscription:
@@ -428,6 +479,50 @@ class DeepSeekTranscription:
         return (_json_object(resp, "STT").get("text") or "").strip()
 
 
+class DeepgramTranscription:
+    """Deepgram /v1/listen pre-recorded REST transcription (e.g. deepgram:nova-3)."""
+
+    def __init__(self, model: str, api_key: str | None, base_url: str, language: str = ""):
+        self.model = model or "nova-3"
+        self.name = f"deepgram:{self.model}"
+        self._key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.language = normalize_language(language)
+        self.last_ms = 0.0
+
+    @property
+    def key_missing(self) -> bool:
+        return not self._key
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        if not self._key:
+            raise MissingSTTKey(self.name)
+        params: dict[str, str] = {"model": self.model, "smart_format": "true"}
+        if self.language:
+            params["language"] = self.language
+        else:
+            params["detect_language"] = "true"
+        t0 = time.perf_counter()
+        resp = await client(self.base_url).post(
+            f"{self.base_url}/v1/listen",
+            params=params,
+            headers={"authorization": f"Token {self._key}", "content-type": "audio/wav"},
+            content=pcm_to_wav(pcm, rate),
+            timeout=httpx.Timeout(30.0),
+        )
+        self.last_ms = (time.perf_counter() - t0) * 1000
+        if resp.status_code >= 400:
+            raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
+        data = _json_object(resp, "STT")
+        channels = (data.get("results") or {}).get("channels") or []
+        if not isinstance(channels, list) or not channels:
+            return ""
+        alts = (channels[0] or {}).get("alternatives") or []
+        if not isinstance(alts, list) or not alts:
+            return ""
+        return str((alts[0] or {}).get("transcript") or "").strip()
+
+
 class SpeechOff(RuntimeError):
     """Push to talk is off: the planner runs on this computer and no speech
     model was picked for it (public #1220, safety/egress.keep_local)."""
@@ -470,6 +565,8 @@ def make_stt(spec: str, config: Config) -> STT:
         return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor, language)
     if vendor == "deepseek":
         return DeepSeekTranscription(config.api_key("deepseek"), config.base_url("deepseek"))
+    if vendor == "deepgram":
+        return DeepgramTranscription(model or "nova-3", config.api_key("deepgram"), config.base_url("deepgram"), language)
     if is_local(spec):
         return LocalTranscription(spec, normalize_language(language))
     if vendor == "gemini":
