@@ -1,0 +1,128 @@
+"""Unit tests for Cerebras Live backend (`cerebras-live:inkling-2-small`)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from freefall.config import Config
+from freefall.live import TOOLS, make_backend
+from freefall.live.cerebras import _strip_old_images
+from freefall.providers import _http
+from freefall.types import Frame
+
+FRAME = Frame(b"\xff\xd8jpeg", 1280, 800, 0.0)
+
+
+def sse(events):
+    body = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+    return httpx.Response(200, content=body.encode(), headers={"content-type": "text/event-stream"})
+
+
+class StubSTT:
+    def __init__(self, reply: str):
+        self.reply = reply
+        self.calls = 0
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        self.calls += 1
+        return self.reply
+
+
+def test_cerebras_live_requires_key(monkeypatch):
+    monkeypatch.delenv("CEREBRAS_API_KEY", raising=False)
+    b = make_backend("cerebras-live:inkling-2-small", Config())
+    with pytest.raises(RuntimeError, match="CEREBRAS_API_KEY"):
+        asyncio.run(b.connect("sys", TOOLS))
+
+
+def test_cerebras_live_tool_call_and_follow_up_replay(monkeypatch):
+    seen = []
+    responses = [
+        sse(
+            [
+                {"choices": [{"delta": {"role": "assistant", "reasoning": "Open Calculator."}}]},
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "act",
+                                            "arguments": '{"lines": ["open \\"Calculator\\""]}',
+                                        },
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                },
+                {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 20}},
+            ]
+        ),
+        sse(
+            [
+                {"choices": [{"delta": {"role": "assistant", "content": "Opened Calculator."}}]},
+                {"choices": [], "usage": {"prompt_tokens": 140, "completion_tokens": 8}},
+            ]
+        ),
+    ]
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return responses.pop(0)
+
+    c = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(_http, "client", lambda base_url="": c)
+    monkeypatch.setenv("CEREBRAS_API_KEY", "csk-test12345678")
+
+    async def run():
+        b = make_backend("cerebras-live:inkling-2-small", Config(), stt=StubSTT("open calculator"))
+        await b.connect("You are Freefall live.", TOOLS)
+        await b.send_frame(FRAME)
+        await b.send_text("open calculator")
+        events = []
+        async for ev in b.events():
+            events.append(ev)
+            if ev.kind == "tool_call":
+                await b.send_tool_result(ev.call_id, ev.name, {"ok": True})
+            elif ev.kind == "turn_complete":
+                await b.close()
+        return events
+
+    events = asyncio.run(run())
+    kinds = [e.kind for e in events]
+    assert "tool_call" in kinds and "transcript_out" in kinds and "turn_complete" in kinds
+    tc = next(e for e in events if e.kind == "tool_call")
+    assert tc.name == "act" and tc.args == {"lines": ['open "Calculator"']}
+    out = next(e for e in events if e.kind == "transcript_out")
+    assert out.text == "Opened Calculator."
+    # First request includes image and tools, no stream_options.
+    assert "stream_options" not in seen[0]
+    assert seen[0]["model"] == "inkling-2-small"
+    assert any(t["function"]["name"] == "act" for t in seen[0]["tools"])
+    # Second request replays reasoning + tool_calls and matching tool result.
+    assistant_msg = seen[1]["messages"][-2]
+    tool_msg = seen[1]["messages"][-1]
+    assert assistant_msg["reasoning"] == "Open Calculator."
+    assert assistant_msg["tool_calls"][0]["id"] == "call_1"
+    assert tool_msg["role"] == "tool" and tool_msg["tool_call_id"] == "call_1"
+
+
+def test_strip_old_images_keeps_only_newest():
+    msgs = [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:a"}}, {"type": "text", "text": "one"}]},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:b"}}, {"type": "text", "text": "two"}]},
+    ]
+    cleaned = _strip_old_images(msgs)
+    assert cleaned[0]["content"] == "one"
+    assert isinstance(cleaned[2]["content"], list) and cleaned[2]["content"][0]["image_url"]["url"] == "data:b"

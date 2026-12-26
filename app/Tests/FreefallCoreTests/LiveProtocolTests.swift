@@ -40,6 +40,9 @@ import Testing
         #expect(LiveProviders.forApp(nil) == LiveProviders.appDefault)
         #expect(LiveProviders.forApp("openai-realtime:gpt-realtime-2.1") == "openai-realtime:gpt-realtime-2.1")
         #expect(LiveProviders.forApp("gemini-live:gemini-4-live") == "gemini-live:gemini-4-live")
+        #expect(LiveProviders.forApp("cerebras-live:inkling-2-small") == "cerebras-live:inkling-2-small")
+        #expect(LiveProviders.keepsVoiceLocal("cerebras-live:inkling-2-small"))
+        #expect(!LiveProviders.keepsVoiceLocal("gemini-live:gemini-live-1"))
     }
 
     @Test func defaultIsGeminiLive1AndDuplexIsAChoice() {

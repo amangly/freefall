@@ -36,7 +36,7 @@ fn company(vendor: &str) -> Option<&'static str> {
         "anthropic" | "claude" => "Anthropic",
         "gemini" | "google" | "gemini-live" | "gemini-computer-use" => "Google",
         "deepseek" => "DeepSeek",
-        "cerebras" => "Cerebras",
+        "cerebras" | "cerebras-live" => "Cerebras",
         "dashscope" | "qwen" | "qwen-omni" => "Alibaba Cloud",
         "vercel" => "Vercel",
         "groq" => "Groq",

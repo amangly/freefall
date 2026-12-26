@@ -390,7 +390,7 @@ final class AppState: ObservableObject {
         didSet {
             guard speechModel != oldValue else { return }
             defaults.set(speechModel, forKey: "speechModel")
-            if !speechModel.isEmpty && live { endLive(notify: true) }
+            if !speechModel.isEmpty && live && !LiveProviders.keepsVoiceLocal(effectiveLiveProvider) { endLive(notify: true) }
             brainSettingsChanged()
         }
     }
@@ -632,8 +632,19 @@ final class AppState: ObservableObject {
     /// to its model, so turning it on ends Live; then restart our brain.
     func setVoiceLocal(_ on: Bool) {
         voiceLocal = on
-        if on && live { endLive(notify: true) }
+        if on && live && !LiveProviders.keepsVoiceLocal(effectiveLiveProvider) { endLive(notify: true) }
         brainSettingsChanged()
+    }
+
+    /// The Live backend the app starts: Cerebras Live automatically when
+    /// Cerebras is the selected model and no Gemini key overrides it.
+    var effectiveLiveProvider: String {
+        let chosen = LiveProviders.forApp(liveProvider)
+        if provider == "Cerebras", chosen == LiveProviders.appDefault, !keyIsSaved("GEMINI_API_KEY") {
+            let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "cerebras-live:\(m.isEmpty ? "inkling-2-small" : m)"
+        }
+        return chosen
     }
 
     // MARK: - What leaves the Mac
@@ -642,7 +653,7 @@ final class AppState: ObservableObject {
     /// Live is on), OpenAI when its key is saved (speech-to-text and the
     /// safety check), and whoever the connected brain reported it uses.
     func recipients(includeLive: Bool) -> [String] {
-        Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
+        Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? effectiveLiveProvider : nil,
                               openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: deciderSpec,
                               brainSpecs: brainReportsSpecs,
@@ -753,7 +764,7 @@ final class AppState: ObservableObject {
     /// of that process only: the selected provider's, the Live model's, and
     /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
     var keyAccountsForBrain: [String] {
-        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider))
+        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: effectiveLiveProvider)
     }
 
     /// The brain URL as Settings > Brain checks it (plain ws:// rules).
@@ -1144,10 +1155,12 @@ final class AppState: ObservableObject {
                 self.reconnectAttempt = 0
                 self.notify(.reconnected, state: .done)
             }
-            // A reconnect keeps Live on, unless the voice now stays on this Mac.
-            if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal {
+            // A reconnect keeps Live on, unless the voice now stays on this Mac
+            // and the chosen Live backend streams audio off-device.
+            let liveSpec = self.effectiveLiveProvider
+            if self.live && (LiveProviders.keepsVoiceLocal(liveSpec) || (!self.voiceKeptLocal && !self.voiceStaysLocal)) {
                 self.liveRan = false
-                s.startLive(provider: LiveProviders.forApp(self.liveProvider))
+                s.startLive(provider: liveSpec)
             } else if self.live {
                 self.endLive(notify: false)
             }
@@ -1620,9 +1633,11 @@ final class AppState: ObservableObject {
         if on == live { return }
         liveError = nil
         if !on { wantsLive = false; endLive(notify: true); return }
-        // Live streams the mic to its model: refused while the voice stays on
-        // this Mac (the brain refuses it too), before asking for any consent.
-        if voiceKeptLocal || voiceStaysLocal {
+        // Cloud-audio Live backends stream the mic to their model: refused
+        // while voice stays on this Mac. Local-voice Live backends (Cerebras)
+        // transcribe locally and never stream audio off-device.
+        let liveSpec = effectiveLiveProvider
+        if !LiveProviders.keepsVoiceLocal(liveSpec), voiceKeptLocal || voiceStaysLocal {
             wantsLive = false
             notify(.liveRefused(model: LocalSpeechModel.named(speechModel), whisperServer: voiceLocal), state: .error)
             return
@@ -1646,7 +1661,7 @@ final class AppState: ObservableObject {
         live = true
         liveDetail = "Starting"
         liveRan = false
-        if let session, status == .connected { session.startLive(provider: LiveProviders.forApp(liveProvider)) } else if status != .connecting { connect() }
+        if let session, status == .connected { session.startLive(provider: liveSpec) } else if status != .connecting { connect() }
         overlay.model.set(state: .listening)
     }
 

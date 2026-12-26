@@ -158,6 +158,7 @@ def _key_vendor(spec: str) -> str | None:
         "realtime": "openai",
         "qwen": "dashscope",
         "qwen-omni": "dashscope",
+        "cerebras-live": "cerebras",
     }.get(vendor, vendor)
 
 

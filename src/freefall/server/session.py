@@ -137,6 +137,8 @@ LIVE_KEYS = {
     "openai-realtime": ("OpenAI", "OPENAI_API_KEY"),
     "realtime": ("OpenAI", "OPENAI_API_KEY"),
     "openai": ("OpenAI", "OPENAI_API_KEY"),
+    "cerebras-live": ("Cerebras", "CEREBRAS_API_KEY"),
+    "cerebras": ("Cerebras", "CEREBRAS_API_KEY"),
 }
 
 
@@ -2308,7 +2310,7 @@ class Session:
                 log(f"refused live.start: {exc}")
                 await self.emit("live.state", on=False, provider=redact(provider[:256]), error=str(exc))
                 raise LiveStartError(str(exc)) from None
-        if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
+        if voice_stays_local(cfg) and split_spec(spec)[0] not in ("fake", "cerebras-live", "cerebras"):
             # Live streams the microphone to its model; "voice stays on this
             # Mac" (stt = whisper-local) rules that out, so refuse in code.
             # A speech model the brain runs itself does too, with that switch
@@ -2339,10 +2341,13 @@ class Session:
                 backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms, speak=speak)
                 grounder = None
                 if cfg.grounder:
-                    try:
-                        grounder = ProviderGrounder(cfg.grounder, cfg)
-                    except Exception:
-                        grounder = None
+                    from ..cli import _vendor_has_key
+
+                    if _vendor_has_key(cfg, cfg.grounder):
+                        try:
+                            grounder = ProviderGrounder(cfg.grounder, cfg)
+                        except Exception:
+                            grounder = None
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
                 elements = self.elements if self.target_app and not self.local else None

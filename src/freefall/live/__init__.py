@@ -39,6 +39,8 @@ LIVE_VENDORS = {
     "qwen": "qwen",
     "qwen-omni": "qwen",
     "dashscope": "qwen",
+    "cerebras-live": "cerebras",
+    "cerebras": "cerebras",
     "fake": "fake",
 }
 
@@ -49,8 +51,8 @@ def make_backend(spec: str | None, config, *, speak: bool = False, **kw) -> Live
     if mod is None:
         raise ValueError(f"unknown live provider {vendor!r}; known: {', '.join(sorted(LIVE_VENDORS))}")
     module = importlib.import_module(f"{__name__}.{mod}")
-    # Only the OpenAI-compatible backends negotiate voice output on connect.
-    if mod in ("openai", "qwen"):
+    # Only the OpenAI-compatible and Cerebras backends negotiate voice output on connect.
+    if mod in ("openai", "qwen", "cerebras"):
         kw["speak"] = speak
     return module.create(model, config, **kw)
 
