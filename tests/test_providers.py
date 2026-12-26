@@ -206,6 +206,65 @@ def test_cerebras_reasoning_effort_adds_headroom(mock, monkeypatch):
     assert body2["max_completion_tokens"] == 50 + 2048
 
 
+def test_cerebras_planner_uses_freefall_commands_tool(mock, monkeypatch):
+    seen = mock(
+        lambda r: sse(
+            [
+                {"choices": [{"delta": {"role": "assistant", "reasoning": "Open Calculator."}}]},
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {"name": "freefall_commands", "arguments": '{"lines": ['},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "function": {
+                                            "arguments": '"open \\"Calculator\\"", "done \\"Opened\\""]}'
+                                        },
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                },
+                {"choices": [], "usage": {"prompt_tokens": 120, "completion_tokens": 25}},
+            ]
+        )
+    )
+    p = get_provider("cerebras:inkling-2-small", cfg_with(monkeypatch, CEREBRAS_API_KEY="csk-test12345678"))
+    planner_msgs = [Message("system", "You are Freefall, an agent."), Message("user", "Task: open Calculator")]
+
+    async def go():
+        return [c async for c in p.stream(planner_msgs, images=(FRAME,), max_tokens=600)]
+
+    out = "".join(asyncio.run(go()))
+    assert out == 'open "Calculator"\ndone "Opened"\n'
+    body = json.loads(seen[0].content)
+    assert body["reasoning_effort"] == "low"
+    assert body["max_completion_tokens"] == 600 + 2048
+    assert body["tools"][0]["function"]["name"] == "freefall_commands"
+    assert body["tool_choice"] == {"type": "function", "function": {"name": "freefall_commands"}}
+    assert "freefall_commands" in body["messages"][0]["content"]
+    assert (p.timing.input_tokens, p.timing.output_tokens) == (120, 25)
+
+
 def test_cerebras_needs_its_key(mock, monkeypatch):
     seen = mock(lambda r: sse([]))
     monkeypatch.delenv("CEREBRAS_API_KEY", raising=False)
