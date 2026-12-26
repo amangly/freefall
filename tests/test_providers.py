@@ -166,6 +166,54 @@ def test_deepseek_needs_its_key(mock, monkeypatch):
     assert seen == []
 
 
+def test_cerebras_stream(mock, monkeypatch):
+    seen = mock(
+        lambda r: sse(
+            [
+                {"choices": [{"delta": {"role": "assistant", "content": None, "reasoning": "hidden"}}]},
+                {"choices": [{"delta": {"content": "click 1 2\n"}}]},
+                {"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 3}},
+            ]
+        )
+    )
+    p = get_provider("cerebras:inkling-2-small", cfg_with(monkeypatch, CEREBRAS_API_KEY="csk-test12345678"))
+    assert p.name == "cerebras:inkling-2-small"
+    assert collect(p) == ["click 1 2\n"]  # parsed reasoning never reaches the command parser
+    assert str(seen[0].url) == "https://api.cerebras.ai/v1/chat/completions"
+    assert seen[0].headers["authorization"] == "Bearer csk-test12345678"
+    body = json.loads(seen[0].content)
+    assert body["model"] == "inkling-2-small" and body["stream"] is True
+    assert "stream_options" not in body and "max_tokens" not in body
+    assert body["max_completion_tokens"] == 50 and body["reasoning_effort"] == "none"
+    assert body["messages"][-1]["content"][0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    assert (p.timing.input_tokens, p.timing.output_tokens) == (9, 3)
+
+
+def test_cerebras_reasoning_effort_adds_headroom(mock, monkeypatch):
+    seen = mock(lambda r: sse([{"choices": [{"delta": {"content": "wait 1\n"}}]}]))
+    cfg = cfg_with(monkeypatch, CEREBRAS_API_KEY="csk-test12345678")
+    cfg.reasoning_effort = "low"
+    collect(get_provider("cerebras:inkling-2-small", cfg), images=())
+    body = json.loads(seen[0].content)
+    assert body["reasoning_effort"] == "low"
+    assert body["max_completion_tokens"] == 50 + 2048
+
+    # Models where reasoning cannot be disabled default to low effort with headroom.
+    cfg_default = cfg_with(monkeypatch, CEREBRAS_API_KEY="csk-test12345678")
+    collect(get_provider("cerebras:gpt-oss-120b", cfg_default), images=())
+    body2 = json.loads(seen[1].content)
+    assert body2["reasoning_effort"] == "low"
+    assert body2["max_completion_tokens"] == 50 + 2048
+
+
+def test_cerebras_needs_its_key(mock, monkeypatch):
+    seen = mock(lambda r: sse([]))
+    monkeypatch.delenv("CEREBRAS_API_KEY", raising=False)
+    with pytest.raises(ProviderError, match="CEREBRAS_API_KEY"):
+        collect(get_provider("cerebras:inkling-2-small", Config()))
+    assert seen == []
+
+
 def test_http_error_is_sanitized(mock, monkeypatch):
     mock(
         lambda r: httpx.Response(404, json={"error": {"message": "model gone", "code": 404}, "user_id": "user_secret"})

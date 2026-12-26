@@ -57,6 +57,7 @@ public enum KeyCheck {
                          headers: { ["x-goog-api-key": $0] })
         case "OpenRouter": return Route(vendor: "openrouter", base: "https://openrouter.ai/api/v1", path: "/key", headers: bearer)
         case "DeepSeek": return Route(vendor: "deepseek", base: "https://api.deepseek.com", path: "/models", headers: bearer)
+        case "Cerebras": return Route(vendor: "cerebras", base: "https://api.cerebras.ai/v1", path: "/models", headers: bearer)
         default: return nil
         }
     }

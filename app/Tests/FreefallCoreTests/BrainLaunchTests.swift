@@ -11,8 +11,9 @@ import Testing
         #expect(BrainLaunch.spec(provider: "Demo", model: "") == "fake:demo")
         #expect(BrainLaunch.spec(provider: "openai", model: "gpt-6-luna") == "openai:gpt-6-luna")
         #expect(BrainLaunch.keyAccounts == ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
-                                            "DEEPSEEK_API_KEY"])
+                                            "DEEPSEEK_API_KEY", "CEREBRAS_API_KEY"])
         #expect(BrainLaunch.spec(provider: "DeepSeek", model: "") == "deepseek:deepseek-flash")
+        #expect(BrainLaunch.spec(provider: "Cerebras", model: "") == "cerebras:inkling-2-small")
         #expect(BrainLaunch.provider(named: "Demo").keyAccount == nil)
     }
 
@@ -72,8 +73,8 @@ import Testing
 
     @Test func redactScrubsKeysAndTokenShapes() {
         let key = "plain-synthetic-value-42"
-        let t = BrainLaunch.redact("bad \(key) Bearer abcdef123456 sk-or-v1-abcdef123 ?key=AIzaXYZ&alt=sse", secrets: [key, "short"])
-        #expect(!t.contains(key) && !t.contains("abcdef123456") && !t.contains("sk-or") && !t.contains("AIzaXYZ"))
+        let t = BrainLaunch.redact("bad \(key) Bearer abcdef123456 sk-or-v1-abcdef123 csk-abcdef123456 ?key=AIzaXYZ&alt=sse", secrets: [key, "short"])
+        #expect(!t.contains(key) && !t.contains("abcdef123456") && !t.contains("sk-or") && !t.contains("csk-") && !t.contains("AIzaXYZ"))
         #expect(t.contains("Bearer [redacted]") && t.contains("alt=sse") && t.hasPrefix("bad "))
     }
 

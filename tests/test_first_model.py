@@ -58,6 +58,7 @@ def test_then_the_chatgpt_plan_other_keys_local_and_the_demo():
     assert first_model.pick(keys("anthropic"), lambda: True, never) == "chatgpt:default"
     assert first_model.pick(keys("anthropic"), lambda: False, never) == "anthropic:claude-haiku-5-5"
     assert first_model.pick(keys("deepseek"), lambda: False, never) == "deepseek:deepseek-flash"
+    assert first_model.pick(keys("cerebras"), lambda: False, never) == "cerebras:inkling-2-small"
     assert first_model.pick(keys(), lambda: False, lambda: ["llama3:8b", "qwen3-vl:4b-instruct"]) == (
         "ollama:qwen3-vl:4b-instruct"
     )
@@ -119,6 +120,7 @@ def no_keys(monkeypatch):
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "DEEPSEEK_API_KEY",
+        "CEREBRAS_API_KEY",
         "CLAUDE_API_KEY",
         "AI_GATEWAY_API_KEY",
         "FREEFALL_PROVIDER",

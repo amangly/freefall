@@ -36,6 +36,7 @@ fn company(vendor: &str) -> Option<&'static str> {
         "anthropic" | "claude" => "Anthropic",
         "gemini" | "google" | "gemini-live" | "gemini-computer-use" => "Google",
         "deepseek" => "DeepSeek",
+        "cerebras" => "Cerebras",
         "dashscope" | "qwen" | "qwen-omni" => "Alibaba Cloud",
         "vercel" => "Vercel",
         "groq" => "Groq",
@@ -283,6 +284,7 @@ mod tests {
     #[test]
     fn specs_name_their_company_like_the_app() {
         assert_eq!(recipient("openai:gpt-6-luna", &none).as_deref(), Some("OpenAI"));
+        assert_eq!(recipient("cerebras:inkling-2-small", &none).as_deref(), Some("Cerebras"));
         assert_eq!(
             recipient("structured:openrouter:google/gemini-2.5-flash", &none).as_deref(),
             Some("OpenRouter (Google model)")

@@ -209,6 +209,46 @@ struct OBChoiceCard: View {
     }
 }
 
+/// Horizontal flow layout that wraps pills onto another row when there are many.
+private struct OBWrapLayout: Layout {
+    var spacing: CGFloat = 4
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? .infinity
+        var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, usedW: CGFloat = 0
+        for s in subviews {
+            let sz = s.sizeThatFits(.unspecified)
+            if x > 0 && x + spacing + sz.width > maxW {
+                y += rowH + lineSpacing
+                x = 0
+                rowH = 0
+            }
+            if x > 0 { x += spacing }
+            x += sz.width
+            rowH = max(rowH, sz.height)
+            usedW = max(usedW, x)
+        }
+        return CGSize(width: usedW, height: y + rowH)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, rowH: CGFloat = 0
+        for s in subviews {
+            let sz = s.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + spacing + sz.width > bounds.maxX {
+                y += rowH + lineSpacing
+                x = bounds.minX
+                rowH = 0
+            }
+            if x > bounds.minX { x += spacing }
+            s.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(sz))
+            x += sz.width
+            rowH = max(rowH, sz.height)
+        }
+    }
+}
+
 /// A two or three way choice drawn as pills (pure SwiftUI so it renders to PNG).
 struct OBSegments<V: Hashable>: View {
     let label: String
@@ -217,7 +257,7 @@ struct OBSegments<V: Hashable>: View {
     var enabled = true
 
     var body: some View {
-        HStack(spacing: 4) {
+        OBWrapLayout(spacing: 4, lineSpacing: 6) {
             ForEach(options.indices, id: \.self) { i in
                 let o = options[i]
                 let on = o.value == selection
